@@ -39,14 +39,14 @@ func FuzzWalCreate(data []byte) int {
 	if err != nil {
 		return 0
 	}
-	if err = w.SaveSnapshot(walpb.Snapshot{}); err != nil {
+	if err = w.SaveSnapshot(&walpb.Snapshot{Index: new(uint64(0)), Term: new(uint64(0))}); err != nil {
 		return 0
 	}
-	if err = w.Save(raftpb.HardState{}, []raftpb.Entry{{Index: 0}}); err != nil {
+	if err = w.Save(&raftpb.HardState{}, []*raftpb.Entry{{Index: new(uint64(0))}}); err != nil {
 		return 0
 	}
 	w.Close()
-	neww, err := Open(zap.NewExample(), p, walpb.Snapshot{})
+	neww, err := Open(zap.NewExample(), p, &walpb.Snapshot{})
 	if err != nil {
 		return 0
 	}
@@ -99,10 +99,10 @@ func FuzzMinimalEtcdVersion(data []byte) int {
 	if err != nil {
 		return 0
 	}
-	ents := make([]raftpb.Entry, 0)
+	ents := make([]*raftpb.Entry, 0)
 	for i := 0; i < noOfEnts%10; i++ {
-		newEnt := raftpb.Entry{}
-		err = f.GenerateStruct(&newEnt)
+		newEnt := &raftpb.Entry{}
+		err = f.GenerateStruct(newEnt)
 		if err != nil {
 			return 0
 		}
