@@ -41,7 +41,6 @@ import (
 	"go.etcd.io/etcd/pkg/v3/wait"
 	"go.etcd.io/etcd/server/v3/auth"
 	"go.etcd.io/etcd/server/v3/etcdserver/api/membership"
-	"go.etcd.io/etcd/server/v3/etcdserver/api/v2store"
 	"go.etcd.io/etcd/server/v3/etcdserver/api/v3alarm"
 	"go.etcd.io/etcd/server/v3/etcdserver/cindex"
 	"go.etcd.io/etcd/server/v3/lease"
@@ -625,12 +624,12 @@ func init() {
 	t := &testing.T{}
 	lg := zaptest.NewLogger(t, zaptest.Level(zapcore.FatalLevel))
 
-	cl := membership.NewCluster(lg)
-	cl.SetStore(v2store.New())
-	cl.AddMember(&membership.Member{ID: types.ID(1)}, true)
-
 	be, _ := betesting.NewDefaultTmpBackend(t)
 	//defer betesting.Close(t, be)
+
+	cl := membership.NewCluster(lg)
+	cl.SetBackend(schema.NewMembershipBackend(lg, be))
+	cl.AddMember(&membership.Member{ID: types.ID(1)}, true)
 
 	schema.CreateMetaBucket(be.BatchTx())
 
@@ -640,19 +639,16 @@ func init() {
 		panic(err)
 	}
 
-	st := v2store.New()
 	srv = &EtcdServer{
 		be:           be,
 		lgMu:         new(sync.RWMutex),
 		lg:           lg,
 		r:            *newRaftNodeForFuzzing(lg),
 		cluster:      cl,
-		v2store:      st,
 		w:            wait.New(),
 		consistIndex: ci,
 		beHooks:      serverstorage.NewBackendHooks(lg, ci),
 		authStore:    auth.NewAuthStore(zap.NewExample(), schema.NewAuthBackend(lg, be), tp, 0),
-		SyncTicker:   &time.Ticker{},
 	}
 	srv.kv = mvcc.New(zap.NewExample(), be, &lease.FakeLessor{}, mvcc.StoreConfig{})
 
@@ -664,7 +660,7 @@ func init() {
 	if err != nil {
 		panic(err)
 	}
-	srv.alarmStore = alarmStore
+	srv.alarmStore.Store(alarmStore)
 	srv.be = be
 	//srv.applyV3Internal = srv.newApplierV3Internal()
 	//srv.applyV3 = srv.newApplierV3()
@@ -686,7 +682,7 @@ func init() {
 func newRaftNodeForFuzzing(lg *zap.Logger) *raftNode {
 	storage := raft.NewMemoryStorage()
 	rs := raft.NewMemoryStorage()
-	storage.SetHardState(raftpb.HardState{Commit: 0, Term: 0})
+	storage.SetHardState(&raftpb.HardState{Commit: new(uint64(0)), Term: new(uint64(0))})
 	c := &raft.Config{
 		ID:              1,
 		ElectionTick:    10,
@@ -748,14 +744,14 @@ func Fuzzapply(data []byte) int {
 	f := fuzz.NewConsumer(data)
 
 	// Create entries
-	ents := make([]raftpb.Entry, 0)
+	ents := make([]*raftpb.Entry, 0)
 	number, err := f.GetInt()
 	if err != nil {
 		return 0
 	}
 	for i := 0; i < number%20; i++ {
-		ent := raftpb.Entry{}
-		err = f.GenerateStruct(&ent)
+		ent := &raftpb.Entry{}
+		err = f.GenerateStruct(ent)
 		if err != nil {
 			return 0
 		}
@@ -772,12 +768,12 @@ func Fuzzapply(data []byte) int {
 	t := &testing.T{}
 	lg := zaptest.NewLogger(t)
 
-	cl := membership.NewCluster(zaptest.NewLogger(t))
-	cl.SetStore(v2store.New())
-	cl.AddMember(&membership.Member{ID: types.ID(1)}, true)
-
 	be, _ := betesting.NewDefaultTmpBackend(t)
 	defer betesting.Close(t, be)
+
+	cl := membership.NewCluster(zaptest.NewLogger(t))
+	cl.SetBackend(schema.NewMembershipBackend(lg, be))
+	cl.AddMember(&membership.Member{ID: types.ID(1)}, true)
 
 	schema.CreateMetaBucket(be.BatchTx())
 
@@ -793,7 +789,7 @@ func Fuzzapply(data []byte) int {
 	}
 
 	// Pass entries to (s *EtcdServer).apply()
-	_, _, _ = srv.apply(ents, &raftpb.ConfState{}, nil)
+	_, _, _ = srv.apply(ents, &etcdProgress{confState: &raftpb.ConfState{}}, nil)
 	return 1
 }
 
@@ -1293,18 +1289,14 @@ func FuzzV3Server(data []byte) int {
 	t := &testing.T{}
 	lg := zaptest.NewLogger(t, zaptest.Level(zapcore.FatalLevel))
 
-	cl := membership.NewCluster(zaptest.NewLogger(t))
-	cl.SetStore(v2store.New())
-	cl.AddMember(&membership.Member{ID: types.ID(1)}, true)
-
 	be, _ := betesting.NewDefaultTmpBackend(t)
 	defer betesting.Close(t, be)
 
-	schema.CreateMetaBucket(be.BatchTx())
+	cl := membership.NewCluster(zaptest.NewLogger(t))
+	cl.SetBackend(schema.NewMembershipBackend(lg, be))
+	cl.AddMember(&membership.Member{ID: types.ID(1)}, true)
 
-	st := make(chan time.Time, 1)
-	tk := &time.Ticker{C: st}
-	tk = time.NewTicker(500 * time.Millisecond)
+	schema.CreateMetaBucket(be.BatchTx())
 
 	ci := cindex.NewConsistentIndex(be)
 	tp, err := auth.NewTokenProvider(lg, tokenTypeSimple, dummyIndexWaiter, simpleTokenTTLDefault)
@@ -1319,7 +1311,6 @@ func FuzzV3Server(data []byte) int {
 		reqIDGen:              idutil.NewGenerator(0, time.Time{}),
 		firstCommitInTerm:     notify.NewNotifier(),
 		clusterVersionChanged: notify.NewNotifier(),
-		SyncTicker:            tk,
 		authStore:             auth.NewAuthStore(lg, schema.NewAuthBackend(lg, be), tp, 0),
 		Cfg:                   config.ServerConfig{ElectionTicks: 10, Logger: lg, TickMs: 10000, SnapshotCatchUpEntries: DefaultSnapshotCatchUpEntries, MaxRequestBytes: 10000},
 	}
