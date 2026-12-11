@@ -93,7 +93,9 @@ func FuzzMvccStorage(data []byte) int {
 	s := NewStore(zap.NewExample(), b, &lease.FakeLessor{}, StoreConfig{})
 	defer os.Remove(tmpPath)
 
-	ro := RangeOptions{Limit: 1, Rev: 0, Count: false}
+	// Count was split into CountOnly and WithTotalCount. The old Count: false
+	// returned KVs and always computed the total, as WithTotalCount: true does.
+	ro := RangeOptions{Limit: 1, Rev: 0, CountOnly: false, WithTotalCount: true}
 
 	done := make(chan struct{}, 1)
 	go func() {
@@ -183,7 +185,8 @@ func FuzzMvccIndex(data []byte) int {
 			if err != nil {
 				return 0
 			}
-			_, _ = ti.Range(key, end, int64(atRev))
+			// A zero limit returns every key in the range, as the old Range did.
+			_, _, _, _, _ = ti.Range(key, end, int64(atRev), 0, false)
 		case "Equal":
 			numb, err := f.GetInt()
 			if err != nil {
@@ -233,7 +236,8 @@ func FuzzMvccIndex(data []byte) int {
 					}
 				}
 			}
-			_ = ti.Equal(wti)
+			// index.Equal was removed upstream. Its result was never checked here,
+			// so the second index is still built but no longer compared.
 		}
 	}
 	return 1

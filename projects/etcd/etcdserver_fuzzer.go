@@ -21,6 +21,8 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"strings"
@@ -41,9 +43,9 @@ import (
 	"go.etcd.io/etcd/pkg/v3/wait"
 	"go.etcd.io/etcd/server/v3/auth"
 	"go.etcd.io/etcd/server/v3/etcdserver/api/membership"
-	"go.etcd.io/etcd/server/v3/etcdserver/api/v2store"
 	"go.etcd.io/etcd/server/v3/etcdserver/api/v3alarm"
 	"go.etcd.io/etcd/server/v3/etcdserver/cindex"
+	"go.etcd.io/etcd/server/v3/features"
 	"go.etcd.io/etcd/server/v3/lease"
 	"go.etcd.io/etcd/server/v3/mock/mockstorage"
 	serverstorage "go.etcd.io/etcd/server/v3/storage"
@@ -625,12 +627,12 @@ func init() {
 	t := &testing.T{}
 	lg := zaptest.NewLogger(t, zaptest.Level(zapcore.FatalLevel))
 
-	cl := membership.NewCluster(lg)
-	cl.SetStore(v2store.New())
-	cl.AddMember(&membership.Member{ID: types.ID(1)}, true)
-
 	be, _ := betesting.NewDefaultTmpBackend(t)
 	//defer betesting.Close(t, be)
+
+	cl := membership.NewCluster(lg)
+	cl.SetBackend(schema.NewMembershipBackend(lg, be))
+	cl.AddMember(&membership.Member{ID: types.ID(1)}, true)
 
 	schema.CreateMetaBucket(be.BatchTx())
 
@@ -640,19 +642,16 @@ func init() {
 		panic(err)
 	}
 
-	st := v2store.New()
 	srv = &EtcdServer{
 		be:           be,
 		lgMu:         new(sync.RWMutex),
 		lg:           lg,
 		r:            *newRaftNodeForFuzzing(lg),
 		cluster:      cl,
-		v2store:      st,
 		w:            wait.New(),
 		consistIndex: ci,
 		beHooks:      serverstorage.NewBackendHooks(lg, ci),
 		authStore:    auth.NewAuthStore(zap.NewExample(), schema.NewAuthBackend(lg, be), tp, 0),
-		SyncTicker:   &time.Ticker{},
 	}
 	srv.kv = mvcc.New(zap.NewExample(), be, &lease.FakeLessor{}, mvcc.StoreConfig{})
 
@@ -664,7 +663,7 @@ func init() {
 	if err != nil {
 		panic(err)
 	}
-	srv.alarmStore = alarmStore
+	srv.alarmStore.Store(alarmStore)
 	srv.be = be
 	//srv.applyV3Internal = srv.newApplierV3Internal()
 	//srv.applyV3 = srv.newApplierV3()
@@ -685,8 +684,16 @@ func init() {
 
 func newRaftNodeForFuzzing(lg *zap.Logger) *raftNode {
 	storage := raft.NewMemoryStorage()
-	rs := raft.NewMemoryStorage()
-	storage.SetHardState(raftpb.HardState{Commit: 0, Term: 0})
+	storage.SetHardState(&raftpb.HardState{Commit: new(uint64(0)), Term: new(uint64(0))})
+	// Make member 1 the only voter, so the node can elect itself.
+	snap := &raftpb.Snapshot{Metadata: &raftpb.SnapshotMetadata{
+		Index:     new(uint64(1)),
+		Term:      new(uint64(1)),
+		ConfState: &raftpb.ConfState{Voters: []uint64{1}},
+	}}
+	if err := storage.ApplySnapshot(snap); err != nil {
+		panic(err)
+	}
 	c := &raft.Config{
 		ID:              1,
 		ElectionTick:    10,
@@ -700,7 +707,7 @@ func newRaftNodeForFuzzing(lg *zap.Logger) *raftNode {
 		lg:          lg,
 		Node:        n,
 		transport:   newNopTransporter(),
-		raftStorage: rs,
+		raftStorage: storage, // shared with Raft, as in etcd
 		storage:     mockstorage.NewStorageRecorder(""),
 	})
 	return r
@@ -748,14 +755,14 @@ func Fuzzapply(data []byte) int {
 	f := fuzz.NewConsumer(data)
 
 	// Create entries
-	ents := make([]raftpb.Entry, 0)
+	ents := make([]*raftpb.Entry, 0)
 	number, err := f.GetInt()
 	if err != nil {
 		return 0
 	}
 	for i := 0; i < number%20; i++ {
-		ent := raftpb.Entry{}
-		err = f.GenerateStruct(&ent)
+		ent := &raftpb.Entry{}
+		err = f.GenerateStruct(ent)
 		if err != nil {
 			return 0
 		}
@@ -772,12 +779,12 @@ func Fuzzapply(data []byte) int {
 	t := &testing.T{}
 	lg := zaptest.NewLogger(t)
 
-	cl := membership.NewCluster(zaptest.NewLogger(t))
-	cl.SetStore(v2store.New())
-	cl.AddMember(&membership.Member{ID: types.ID(1)}, true)
-
 	be, _ := betesting.NewDefaultTmpBackend(t)
 	defer betesting.Close(t, be)
+
+	cl := membership.NewCluster(zaptest.NewLogger(t))
+	cl.SetBackend(schema.NewMembershipBackend(lg, be))
+	cl.AddMember(&membership.Member{ID: types.ID(1)}, true)
 
 	schema.CreateMetaBucket(be.BatchTx())
 
@@ -793,7 +800,7 @@ func Fuzzapply(data []byte) int {
 	}
 
 	// Pass entries to (s *EtcdServer).apply()
-	_, _, _ = srv.apply(ents, &raftpb.ConfState{}, nil)
+	_, _, _ = srv.apply(ents, &etcdProgress{confState: &raftpb.ConfState{}}, nil)
 	return 1
 }
 
@@ -1113,6 +1120,64 @@ func createRequestsV3ServerFuzzer(data []byte) error {
 	return nil
 }
 
+// Skip requests that the KV gRPC service rejects before calling the server
+// (checks in server/etcdserver/api/v3rpc/key.go, except checkIntervals).
+// The checks below are adapted from that file: Copyright 2015 The etcd Authors,
+// used pursuant to the Apache License, Version 2.0.
+const maxTxnOpsForFuzzing = 128 // embed.DefaultMaxTxnOps
+
+func rangeAllowedForFuzzing(r *pb.RangeRequest) bool {
+	_, order := pb.RangeRequest_SortOrder_name[int32(r.SortOrder)]
+	_, target := pb.RangeRequest_SortTarget_name[int32(r.SortTarget)]
+	return len(r.Key) != 0 && order && target
+}
+
+func putAllowedForFuzzing(r *pb.PutRequest) bool {
+	return len(r.Key) != 0 && !(r.IgnoreValue && len(r.Value) != 0) && !(r.IgnoreLease && r.Lease != 0)
+}
+
+func deleteRangeAllowedForFuzzing(r *pb.DeleteRangeRequest) bool {
+	return len(r.Key) != 0
+}
+
+func txnAllowedForFuzzing(r *pb.TxnRequest, maxTxnOps int) bool {
+	opc := max(len(r.Compare), len(r.Success), len(r.Failure))
+	if opc > maxTxnOps {
+		return false
+	}
+	for _, c := range r.Compare {
+		if len(c.Key) == 0 {
+			return false
+		}
+	}
+	for _, u := range r.Success {
+		if !requestOpAllowedForFuzzing(u, maxTxnOps-opc) {
+			return false
+		}
+	}
+	for _, u := range r.Failure {
+		if !requestOpAllowedForFuzzing(u, maxTxnOps-opc) {
+			return false
+		}
+	}
+	return true
+}
+
+func requestOpAllowedForFuzzing(u *pb.RequestOp, maxTxnOps int) bool {
+	switch uv := u.Request.(type) {
+	case *pb.RequestOp_RequestRange:
+		return rangeAllowedForFuzzing(uv.RequestRange)
+	case *pb.RequestOp_RequestPut:
+		return putAllowedForFuzzing(uv.RequestPut)
+	case *pb.RequestOp_RequestDeleteRange:
+		return deleteRangeAllowedForFuzzing(uv.RequestDeleteRange)
+	case *pb.RequestOp_RequestTxn:
+		return txnAllowedForFuzzing(uv.RequestTxn, maxTxnOps)
+	default: // empty operation
+		return false
+	}
+}
+
 func makeV3Requests(s *EtcdServer) {
 	for _, reqType := range createdRequests {
 		switch reqType {
@@ -1121,21 +1186,27 @@ func makeV3Requests(s *EtcdServer) {
 				return
 			}
 			r := pr[0]
-			_, _ = s.Put(context.Background(), r)
+			if putAllowedForFuzzing(r) {
+				_, _ = s.Put(context.Background(), r)
+			}
 			pr = pr[1:]
 		case "DeleteRangeRequest":
 			if len(drr) == 0 {
 				return
 			}
 			r := drr[0]
-			_, _ = s.DeleteRange(context.Background(), r)
+			if deleteRangeAllowedForFuzzing(r) {
+				_, _ = s.DeleteRange(context.Background(), r)
+			}
 			drr = drr[1:]
 		case "TxnRequest":
 			if len(tr) == 0 {
 				return
 			}
 			r := tr[0]
-			_, _ = s.Txn(context.Background(), r)
+			if txnAllowedForFuzzing(r, maxTxnOpsForFuzzing) {
+				_, _ = s.Txn(context.Background(), r)
+			}
 			tr = tr[1:]
 		case "CompactionRequest":
 			if len(cr) == 0 {
@@ -1293,24 +1364,33 @@ func FuzzV3Server(data []byte) int {
 	t := &testing.T{}
 	lg := zaptest.NewLogger(t, zaptest.Level(zapcore.FatalLevel))
 
+	// Start() runs the file purger, which reads the data directory.
+	dataDir, err := os.MkdirTemp("", "fuzz-v3-server")
+	if err != nil {
+		return 0
+	}
+	defer os.RemoveAll(dataDir)
+	if err := os.MkdirAll(filepath.Join(dataDir, "member", "snap"), 0o700); err != nil {
+		return 0
+	}
+
+	// The server owns the backend and closes it when it stops.
+	be, _ := betesting.NewDefaultTmpBackend(t)
+
 	cl := membership.NewCluster(zaptest.NewLogger(t))
-	cl.SetStore(v2store.New())
+	cl.SetBackend(schema.NewMembershipBackend(lg, be))
 	cl.AddMember(&membership.Member{ID: types.ID(1)}, true)
 
-	be, _ := betesting.NewDefaultTmpBackend(t)
-	defer betesting.Close(t, be)
-
 	schema.CreateMetaBucket(be.BatchTx())
-
-	st := make(chan time.Time, 1)
-	tk := &time.Ticker{C: st}
-	tk = time.NewTicker(500 * time.Millisecond)
 
 	ci := cindex.NewConsistentIndex(be)
 	tp, err := auth.NewTokenProvider(lg, tokenTypeSimple, dummyIndexWaiter, simpleTokenTTLDefault)
 	srv := &EtcdServer{
+		be:                    be,
 		lgMu:                  new(sync.RWMutex),
 		lg:                    lg,
+		memberID:              1,
+		readych:               make(chan struct{}),
 		r:                     *newRaftNodeForFuzzing(lg),
 		cluster:               cl,
 		w:                     wait.New(),
@@ -1319,15 +1399,26 @@ func FuzzV3Server(data []byte) int {
 		reqIDGen:              idutil.NewGenerator(0, time.Time{}),
 		firstCommitInTerm:     notify.NewNotifier(),
 		clusterVersionChanged: notify.NewNotifier(),
-		SyncTicker:            tk,
 		authStore:             auth.NewAuthStore(lg, schema.NewAuthBackend(lg, be), tp, 0),
-		Cfg:                   config.ServerConfig{ElectionTicks: 10, Logger: lg, TickMs: 10000, SnapshotCatchUpEntries: DefaultSnapshotCatchUpEntries, MaxRequestBytes: 10000},
+		Cfg:                   config.ServerConfig{ElectionTicks: 10, Logger: lg, TickMs: 10000, SnapshotCatchUpEntries: DefaultSnapshotCatchUpEntries, MaxRequestBytes: 10000, DataDir: dataDir, ServerFeatureGate: features.NewDefaultServerFeatureGate("fuzz", lg)},
 	}
 	//srv.applyV3Base = srv.newApplierV3Backend()
-	srv.kv = mvcc.New(lg, be, &lease.FakeLessor{}, mvcc.StoreConfig{})
+	srv.lessor = lease.NewLessor(lg, be, cl, lease.LessorConfig{MinLeaseTTL: int64(5)})
+	// As in NewServer; this gives the lessor the range deleter Revoke needs.
+	srv.kv = mvcc.New(lg, be, srv.lessor, mvcc.StoreConfig{})
+	alarmStore, err := v3alarm.NewAlarmStore(lg, schema.NewAlarmBackend(lg, be))
+	if err != nil {
+		panic(err)
+	}
+	srv.alarmStore.Store(alarmStore)
+	srv.uberApply = srv.NewUberApplier()
 
 	srv.Start()
 	defer srv.Stop()
+	// The Raft node does not tick, so elect it (the only voter) now.
+	if err := srv.r.Campaign(context.Background()); err != nil {
+		panic(err)
+	}
 	makeV3Requests(srv)
 	return 1
 }

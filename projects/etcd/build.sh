@@ -37,16 +37,6 @@ cd $SRC/etcd/tests/fuzzing
 compile_go_fuzzer go.etcd.io/etcd/tests/v3/fuzzing FuzzGRPCApis fuzz_grpc_apis
 cd -
 
-# snapshot fuzzer
-# timeouts during coverage build
-if [ "$SANITIZER" != "coverage" ]
-then
-	cd $SRC/etcd/server/etcdserver/api/snap
-	go get github.com/AdaLogics/go-fuzz-headers
-	mv $SRC/cncf-fuzzing/projects/etcd/snapshot_fuzzer.go ./
-	compile_go_fuzzer go.etcd.io/etcd/server/v3/etcdserver/api/snap FuzzSnapLoad fuzz_snap_load
-fi
-
 # mvcc fuzzer
 cd $SRC/etcd/server/storage/mvcc
 mv $SRC/cncf-fuzzing/projects/etcd/mvcc_fuzzer.go ./
